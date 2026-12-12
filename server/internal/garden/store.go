@@ -212,6 +212,12 @@ func Backup(ctx context.Context, source, destination string) error {
 	if _, err = db.ExecContext(ctx, "PRAGMA busy_timeout=10000"); err != nil {
 		return err
 	}
+	clean := false
+	defer func() {
+		if !clean {
+			_ = os.Remove(destination)
+		}
+	}()
 	if _, err = db.ExecContext(ctx, "VACUUM INTO ?", destination); err != nil {
 		return err
 	}
@@ -230,5 +236,6 @@ func Backup(ctx context.Context, source, destination string) error {
 	if check != "ok" {
 		return fmt.Errorf("backup integrity check failed: %s", check)
 	}
+	clean = true
 	return nil
 }

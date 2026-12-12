@@ -125,7 +125,7 @@ cd /opt/little-garden
 ./scripts/backup.sh
 ```
 
-The backup uses SQLite `VACUUM INTO` and an integrity check, including committed WAL data. A one-off container can back up the volume even if the main app is stopped. The verified file is copied into `backups/` on the host, with mode 0600, and also remains in the backup volume. Do not copy a live `.db` file without its WAL or substitute a raw filesystem copy for this command.
+The backup uses SQLite `VACUUM INTO` and an integrity check, including committed WAL data. A one-off container can back up the volume even if the main app is stopped. The verified file is copied into `backups/` on the host, with mode 0600, and the temporary container copy is removed. Do not copy a live `.db` file without its WAL or substitute a raw filesystem copy for this command.
 
 Schedule this command daily using the server's own scheduler and transfer backups to a separate destination such as an OSS bucket. **Scheduling, offsite storage and retention have not been configured by this repository.** Decide retention and disk alerts during first deployment. Keep the image ID/release alongside a backup so its schema can be restored by a compatible binary.
 

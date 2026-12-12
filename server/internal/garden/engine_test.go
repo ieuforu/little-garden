@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -236,5 +237,51 @@ func TestRollbackOnFailedCommitAndBackupRestore(t *testing.T) {
 	}
 	if err = Backup(ctx, path, backup); err == nil {
 		t.Fatal("overwrote an existing backup")
+	}
+	if info, err := os.Stat(backup); err != nil || info.Size() == 0 {
+		t.Fatal("existing backup was removed or truncated")
+	}
+	failed := filepath.Join(t.TempDir(), "failed-backup.db")
+	failCtx := &cancelAfterFileExistsContext{Context: ctx, path: failed, ch: make(chan struct{})}
+	if err = Backup(failCtx, path, failed); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled backup error, got %v", err)
+	}
+	if !failCtx.observed {
+		t.Fatal("backup did not create destination before failure")
+	}
+	if _, err = os.Stat(failed); !os.IsNotExist(err) {
+		t.Fatalf("partial backup file left behind: %v", err)
+	}
+}
+
+type cancelAfterFileExistsContext struct {
+	context.Context
+	path     string
+	ch       chan struct{}
+	once     sync.Once
+	observed bool
+}
+
+func (c *cancelAfterFileExistsContext) check() {
+	if info, err := os.Stat(c.path); err == nil && info.Size() > 0 {
+		c.once.Do(func() {
+			c.observed = true
+			close(c.ch)
+		})
+	}
+}
+
+func (c *cancelAfterFileExistsContext) Done() <-chan struct{} {
+	c.check()
+	return c.ch
+}
+
+func (c *cancelAfterFileExistsContext) Err() error {
+	c.check()
+	select {
+	case <-c.ch:
+		return context.Canceled
+	default:
+		return c.Context.Err()
 	}
 }

@@ -16,10 +16,13 @@ mkdir -p -- "$destination"
 chmod 700 "$destination"
 name="garden-$(date -u +%Y%m%dT%H%M%SZ)-${RANDOM}.db"
 job="little-garden-backup-$$-${RANDOM}"
-trap 'docker rm -f "$job" >/dev/null 2>&1 || true' EXIT
-# A one-off process can back up SQLite even when the app container is stopped.
-"${compose[@]}" run -T --name "$job" --no-deps garden backup --output "/backups/$name"
-docker cp "$job:/backups/$name" "$destination/$name"
-chmod 600 "$destination/$name"
+temporary="$destination/$name.tmp"
+trap 'rm -f -- "$temporary"; docker rm -fv "$job" >/dev/null 2>&1 || true' EXIT
+# A one-off process with an ephemeral /backups volume can back up SQLite even when
+# the app container is stopped, without leaving copies inside garden-backups.
+"${compose[@]}" run -T --name "$job" --no-deps -v /backups garden backup --output "/backups/$name"
+docker cp "$job:/backups/$name" "$temporary"
+chmod 600 "$temporary"
+mv -- "$temporary" "$destination/$name"
 echo "Backup saved: $destination/$name"
 # Backups are never restored automatically. Retention is an explicit operator policy.

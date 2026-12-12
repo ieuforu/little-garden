@@ -17,7 +17,7 @@ func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := s.clientIP(r)
-	if !s.limit.allow("ws:"+ip, 0.2, 5) || !s.limit.allow("ws:global", 5, 10) {
+	if !allowRequest(s.wsGlobal, keyedLimit{s.wsLimit, ip, 0.2, 5}) {
 		apiError(w, 429, "rate_limited", 5)
 		return
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -281,6 +282,106 @@ func TestLimitsRemainBoundedAndReturn429(t *testing.T) {
 	}
 	if status != 429 {
 		t.Fatalf("rate limit bypassed: %d", status)
+	}
+}
+
+func TestRateLimiterNamespaceIsolationAndGlobalProtection(t *testing.T) {
+	s, server := testServer(t)
+	s.cfg.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
+	cookie := testSession(t, server)
+
+	// Bound readLimit so we can saturate it across distinct IPs without exhausting readGlobal.
+	s.readLimit = newLimiter(64)
+	callFromIP := func(method, path, body, ip string, sessionCookie *http.Cookie) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, server.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", server.URL)
+		req.Header.Set("X-Real-IP", ip)
+		if sessionCookie != nil {
+			req.AddCookie(sessionCookie)
+		}
+		res, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { res.Body.Close() })
+		return res
+	}
+
+	for i := 1; i <= 64; i++ {
+		ip := fmt.Sprintf("198.51.100.%d", i)
+		if res := callFromIP("GET", "/api/v1/garden", "", ip, nil); res.StatusCode != 200 {
+			t.Fatalf("read %d failed with %d", i, res.StatusCode)
+		}
+	}
+	// A 65th distinct IP must now fail closed on readLimit for unauthenticated reads.
+	planterIP := "203.0.113.99"
+	if res := callFromIP("GET", "/api/v1/garden", "", planterIP, nil); res.StatusCode != 429 {
+		t.Fatalf("saturated readLimit allowed unknown IP read: %d", res.StatusCode)
+	}
+
+	// Authenticated planting from that brand-new IP must still succeed despite readLimit saturation.
+	plantBody := `{"gardenId":1,"requestId":"isolated-namespace-plant","x":1100,"y":950,"palette":1}`
+	if res := callFromIP("POST", "/api/v1/flowers", plantBody, planterIP, cookie); res.StatusCode != 201 {
+		t.Fatalf("readLimit saturation blocked authenticated plant: %d", res.StatusCode)
+	}
+
+	// WebSocket connection from that brand-new IP with a valid session cookie must also succeed.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/ws"
+	wsHeaders := http.Header{
+		"Origin":    {server.URL},
+		"Cookie":    {cookie.String()},
+		"X-Real-IP": {planterIP},
+	}
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: wsHeaders})
+	if err != nil {
+		t.Fatalf("readLimit saturation blocked authenticated websocket: %v", err)
+	}
+	defer conn.CloseNow()
+	if _, data, err := conn.Read(ctx); err != nil {
+		t.Fatalf("websocket snapshot read failed: %v", err)
+	} else {
+		var snap garden.Snapshot
+		if json.Unmarshal(data, &snap) != nil || snap.Type != "snapshot" {
+			t.Fatalf("unexpected websocket payload: %s", data)
+		}
+	}
+
+	// Global exhaustion must neither insert new IP keys nor burn an innocent visitor's 1/3s token.
+	s.readLimit = newLimiter(64)
+	s.readGlobal = newTokenBucket(0.001, 0)
+	if res := callFromIP("GET", "/api/v1/garden", "", "192.0.2.55", nil); res.StatusCode != 429 {
+		t.Fatalf("exhausted readGlobal allowed read: %d", res.StatusCode)
+	}
+	s.readLimit.mu.Lock()
+	readEntries := len(s.readLimit.items)
+	s.readLimit.mu.Unlock()
+	if readEntries != 0 {
+		t.Fatalf("exhausted readGlobal inserted %d readLimit entries", readEntries)
+	}
+
+	s.readGlobal = newTokenBucket(100, 200)
+	freshCookie := testSession(t, server)
+	s.plantGlobal = newTokenBucket(0.001, 0)
+	if res := callFromIP("POST", "/api/v1/flowers", `{"gardenId":1,"requestId":"global-spike-check","x":1150,"y":950,"palette":2}`, "192.0.2.88", freshCookie); res.StatusCode != 429 {
+		t.Fatalf("exhausted plantGlobal allowed plant: %d", res.StatusCode)
+	}
+	// Restore plantGlobal: the visitor must still have all 3 burst tokens intact.
+	s.plantGlobal = newTokenBucket(10, 20)
+	for i := 0; i < 3; i++ {
+		res := callFromIP("POST", "/api/v1/flowers", `{"gardenId":1,"requestId":"visitor-burst-intact","x":1250,"y":950,"palette":2}`, "192.0.2.88", freshCookie)
+		if res.StatusCode != 201 && res.StatusCode != 200 {
+			t.Fatalf("global spike burned visitor token on attempt %d: status=%d", i+1, res.StatusCode)
+		}
+	}
+	if res := callFromIP("POST", "/api/v1/flowers", `{"gardenId":1,"requestId":"visitor-burst-intact","x":1250,"y":950,"palette":2}`, "192.0.2.88", freshCookie); res.StatusCode != 429 {
+		t.Fatalf("expected 4th visitor attempt to hit 429, got %d", res.StatusCode)
 	}
 }
 

@@ -16,22 +16,67 @@ import (
 )
 
 type Server struct {
-	cfg          Config
-	garden       *garden.Engine
-	store        *garden.Store
-	limit        *limiter
-	connections  connectionBudget
-	verification chan struct{}
-	requests     chan struct{}
-	verifier     *http.Client
-	static       fs.FS
-	ctx          context.Context
-	cancel       context.CancelFunc
+	cfg               Config
+	garden            *garden.Engine
+	store             *garden.Store
+	readLimit         *limiter
+	sessionLimit      *limiter
+	plantVisitorLimit *limiter
+	plantIPLimit      *limiter
+	wsLimit           *limiter
+	readGlobal        *tokenBucket
+	sessionGlobal     *tokenBucket
+	plantGlobal       *tokenBucket
+	wsGlobal          *tokenBucket
+	errorLog          *tokenBucket
+	connections       connectionBudget
+	verification      chan struct{}
+	requests          chan struct{}
+	verifier          *http.Client
+	static            fs.FS
+	fileServer        http.Handler
+	ctx               context.Context
+	cancel            context.CancelFunc
 }
 
 func New(cfg Config, g *garden.Engine, store *garden.Store, static fs.FS) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Server{cfg: cfg, garden: g, store: store, limit: newLimiter(20000), connections: connectionBudget{max: cfg.MaxConnections, byIP: make(map[string]int), byVisitor: make(map[string]int)}, verification: make(chan struct{}, 8), requests: make(chan struct{}, 64), verifier: &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, static: static, ctx: ctx, cancel: cancel}
+	var fileServer http.Handler
+	if static != nil {
+		fileServer = http.FileServerFS(static)
+	}
+	return &Server{
+		cfg:               cfg,
+		garden:            g,
+		store:             store,
+		readLimit:         newLimiter(20000),
+		sessionLimit:      newLimiter(10000),
+		plantVisitorLimit: newLimiter(10000),
+		plantIPLimit:      newLimiter(10000),
+		wsLimit:           newLimiter(10000),
+		readGlobal:        newTokenBucket(100, 200),
+		sessionGlobal:     newTokenBucket(1, 5),
+		plantGlobal:       newTokenBucket(10, 20),
+		wsGlobal:          newTokenBucket(5, 10),
+		errorLog:          newTokenBucket(0.2, 2),
+		connections:       connectionBudget{max: cfg.MaxConnections, byIP: make(map[string]int), byVisitor: make(map[string]int)},
+		verification:      make(chan struct{}, 8),
+		requests:          make(chan struct{}, 64),
+		verifier:          &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		static:            static,
+		fileServer:        fileServer,
+		ctx:               ctx,
+		cancel:            cancel,
+	}
+}
+
+func (s *Server) setStatic(static fs.FS) {
+	s.static = static
+	if static != nil {
+		s.fileServer = http.FileServerFS(static)
+	} else {
+		s.fileServer = nil
+	}
 }
 
 func (s *Server) Shutdown() { s.cancel(); s.garden.Shutdown() }
@@ -67,9 +112,13 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
-			if !s.limit.allow("read:"+s.clientIP(r), 2, 60) || !s.limit.allow("read:global", 100, 200) {
-				apiError(w, 429, "rate_limited", 3)
-				return
+			dedicatedLimiter := (r.Method == http.MethodPost && (r.URL.Path == "/api/v1/flowers" || r.URL.Path == "/api/v1/session")) ||
+				(r.Method == http.MethodGet && r.URL.Path == "/api/v1/ws")
+			if !dedicatedLimiter {
+				if !allowRequest(s.readGlobal, keyedLimit{s.readLimit, s.clientIP(r), 2, 60}) {
+					apiError(w, 429, "rate_limited", 3)
+					return
+				}
 			}
 			if r.URL.Path != "/api/v1/ws" {
 				select {
@@ -107,7 +156,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := s.clientIP(r)
-	if !s.limit.allow("session:"+ip, 1.0/60, 3) || !s.limit.allow("session:global", 1, 5) {
+	if !allowRequest(s.sessionGlobal, keyedLimit{s.sessionLimit, ip, 1.0 / 60, 3}) {
 		apiError(w, 429, "rate_limited", 60)
 		return
 	}
@@ -141,7 +190,11 @@ func (s *Server) plant(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 401, "session_required", 0)
 		return
 	}
-	if !s.limit.allow("plant:visitor:"+claims.ID, 1.0/3, 3) || !s.limit.allow("plant:ip:"+s.clientIP(r), 2, 10) || !s.limit.allow("plant:global", 10, 20) {
+	if !allowRequest(
+		s.plantGlobal,
+		keyedLimit{s.plantIPLimit, s.clientIP(r), 2, 10},
+		keyedLimit{s.plantVisitorLimit, claims.ID, 1.0 / 3, 3},
+	) {
 		apiError(w, 429, "rate_limited", 3)
 		return
 	}
@@ -184,6 +237,16 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	if path == "" {
 		path = "index.html"
 	}
+	if !fs.ValidPath(path) || strings.Contains("/"+path, "/.") || path == "placeholder.txt" {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
+	if info, err := fs.Stat(s.static, path); err != nil || info.IsDir() {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
 	if path == "index.html" {
 		w.Header().Set("Cache-Control", "no-cache")
 	} else if strings.HasPrefix(path, "assets/") {
@@ -191,12 +254,8 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 	}
-	if !fs.ValidPath(path) || strings.HasPrefix(path, ".") || path == "placeholder.txt" {
-		http.NotFound(w, r)
-		return
-	}
-	if info, err := fs.Stat(s.static, path); err != nil || info.IsDir() {
-		http.NotFound(w, r)
+	if s.fileServer != nil {
+		s.fileServer.ServeHTTP(w, r)
 		return
 	}
 	http.FileServerFS(s.static).ServeHTTP(w, r)
@@ -240,7 +299,7 @@ func apiError(w http.ResponseWriter, status int, code string, retry int) {
 }
 func (s *Server) internalError(w http.ResponseWriter, err error) {
 	// Bound error logs under an outage; never log bodies, cookies, tokens or client IPs.
-	if s.limit.allow("error:log", 0.2, 2) {
+	if s.errorLog.allow() {
 		slog.Error("request failed", "error", err)
 	}
 	apiError(w, 503, "server_busy", 5)

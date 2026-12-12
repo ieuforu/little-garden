@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, rmSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, readdirSync, statSync, rmSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -44,6 +44,12 @@ test('successful update backs up before switching and records immutable image ID
   assert.equal(f.current(), newImage);
   assert.equal(readFileSync(join(f.root, '.local/deploy/previous'), 'utf8').trim(), oldImage);
   assert.ok(f.log().indexOf('garden backup') < f.log().indexOf('up -d'));
+  assert.ok(f.log().includes('--no-deps -v /backups garden backup'));
+  assert.ok(f.log().includes(' | rm -fv little-garden-backup-'));
+  const backups = readdirSync(join(f.root, 'backups'));
+  assert.equal(backups.length, 1);
+  assert.ok(backups[0].endsWith('.db'));
+  assert.equal(statSync(join(f.root, 'backups', backups[0])).mode & 0o777, 0o600);
 });
 
 test('failed update rolls back only the compatible image without restoring a database', t => {

@@ -6,6 +6,10 @@ A shared garden for small, good things. Pick a color, find an empty spot, and le
 
 React + TypeScript / Canvas 2D / Go / SQLite. Frontend assets are embedded into a single Go executable. Production runs in Docker behind your existing Caddy. Use either direct HTTPS with application abuse controls, or a named Cloudflare Tunnel with additional edge protection.
 
+**Live demo:** [https://garden.selena.ink](https://garden.selena.ink)
+
+![little garden preview](docs/screenshot.png)
+
 ## What works
 
 - A responsive, light paper-and-pastel garden: four palettes, deterministic flowers, gentle growth, optional sound, pan and zoom, keyboard planting, reduced motion.

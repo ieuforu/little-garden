@@ -41,6 +41,7 @@ type Server struct {
 
 func New(cfg Config, g *garden.Engine, store *garden.Store, static fs.FS) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
+	go g.RunLife(ctx)
 	var fileServer http.Handler
 	if static != nil {
 		fileServer = http.FileServerFS(static)
@@ -211,7 +212,8 @@ func (s *Server) plant(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 400, err.Error(), 0)
 		case errors.Is(err, garden.ErrBanned):
 			apiError(w, 403, err.Error(), 0)
-		case errors.Is(err, garden.ErrFull), errors.Is(err, garden.ErrSpacing), errors.Is(err, garden.ErrPaused), errors.Is(err, garden.ErrStale), errors.Is(err, garden.ErrConflict):
+		case errors.Is(err, garden.ErrFull), errors.Is(err, garden.ErrSpacing), errors.Is(err, garden.ErrPaused),
+			errors.Is(err, garden.ErrStale), errors.Is(err, garden.ErrConflict), errors.Is(err, garden.ErrResidentMoved):
 			apiError(w, 409, err.Error(), 0)
 		case errors.Is(err, garden.ErrBusy), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 			apiError(w, 503, "garden_busy", 3)

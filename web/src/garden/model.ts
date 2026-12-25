@@ -1,3 +1,5 @@
+import type { GardenLife, LifeEvent, ResidentID } from "./life";
+
 export interface Flower {
   id: string;
   gardenId: number;
@@ -21,12 +23,14 @@ export interface Snapshot {
   type: "snapshot";
   garden: Garden;
   flowers: Flower[];
+  life?: GardenLife;
 }
 export interface FlowerEvent {
   type: "flower";
   revision: number;
   flower: Flower;
   duplicate?: boolean;
+  life?: GardenLife;
 }
 export interface GardenConfig extends Snapshot {
   siteKey: string;
@@ -40,7 +44,19 @@ export interface PlantRequest extends Point {
   gardenId: number;
   requestId: string;
   palette: number;
+  recipient?: ResidentID;
 }
+
+export function plantingRequest(
+  point: Point, gardenId: number, palette: number, recipient?: ResidentID,
+): PlantRequest {
+  return {
+    x: point.x, y: point.y, gardenId, palette,
+    requestId: crypto.randomUUID(),
+    ...(recipient ? { recipient } : {}),
+  };
+}
+
 export const palettes = [
   { name: "珊瑚橘", color: "#d88a73", center: "#796249", leaf: "#748461", ink: "#ae6654" },
   { name: "雾紫", color: "#b6a2c7", center: "#e6c56e", leaf: "#74856c", ink: "#8a769b" },
@@ -52,7 +68,7 @@ export const palettes = [
 // Only ordered stream events advance revision. A gap requires a fresh snapshot.
 export function reconcile(
   current: Snapshot | null,
-  event: Snapshot | FlowerEvent,
+  event: Snapshot | FlowerEvent | LifeEvent,
 ): Snapshot | null {
   if (event.type === "snapshot") {
     if (
@@ -62,13 +78,25 @@ export function reconcile(
           event.garden.revision < current.garden.revision))
     )
       return current;
+    if (current?.garden.id === event.garden.id &&
+        current.garden.revision === event.garden.revision &&
+        current.life && event.life && current.life.tick > event.life.tick)
+      return { ...event, life: current.life };
     return event;
+  }
+  if (event.type === "life") {
+    if (!current || event.gardenId !== current.garden.id ||
+        event.revision > current.garden.revision) return null;
+    if (event.revision < current.garden.revision ||
+        (current.life && event.life.tick <= current.life.tick)) return current;
+    return { ...current, life: event.life };
   }
   if (!current || event.flower.gardenId !== current.garden.id) return null;
   if (event.revision <= current.garden.revision) return current;
   if (event.revision !== current.garden.revision + 1) return null;
   return {
     ...current,
+    life: event.life ?? current.life,
     garden: {
       ...current.garden,
       revision: event.revision,
@@ -92,7 +120,13 @@ export function acknowledge(
     current.flowers.some((f) => f.id === event.flower.id)
   )
     return current;
-  return { ...current, flowers: [...current.flowers, event.flower] };
+  return {
+    ...current,
+    flowers: [...current.flowers, event.flower],
+    // An out-of-order HTTP response cannot speak for missing stream events.
+    life: event.revision === current.garden.revision + 1
+      ? event.life ?? current.life : current.life,
+  };
 }
 
 export function canPlant(

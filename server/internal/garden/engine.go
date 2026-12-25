@@ -16,7 +16,10 @@ import (
 
 var requestPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,64}$`)
 
-type Subscription struct{ Events chan []byte }
+type Subscription struct {
+	Events chan []byte
+	life   bool
+}
 type Engine struct {
 	mu     sync.Mutex
 	store  *Store
@@ -37,7 +40,9 @@ func New(ctx context.Context, store *Store) (*Engine, error) {
 func (e *Engine) Snapshot() Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.advanceLife(time.Now())
 	s := e.state
+	s.Life = e.state.Life.clone()
 	s.Flowers = append([]Flower{}, e.state.Flowers...)
 	return s
 }
@@ -47,10 +52,13 @@ func (e *Engine) Banned(visitor string) bool {
 	return e.bans[visitor]
 }
 
-func (e *Engine) Subscribe() *Subscription {
+func (e *Engine) Subscribe() *Subscription     { return e.subscribe(false) }
+func (e *Engine) SubscribeLife() *Subscription { return e.subscribe(true) }
+func (e *Engine) subscribe(life bool) *Subscription {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	s := &Subscription{Events: make(chan []byte, 32)}
+	e.advanceLife(time.Now())
+	s := &Subscription{Events: make(chan []byte, 32), life: life}
 	// Subscription and snapshot are atomic relative to a committed planting.
 	data, _ := json.Marshal(e.state)
 	s.Events <- data
@@ -66,7 +74,11 @@ func (e *Engine) drop(s *Subscription) {
 }
 func (e *Engine) broadcast(value any) {
 	data, _ := json.Marshal(value)
+	_, timed := value.(lifeEvent)
 	for s := range e.subs {
+		if timed && !s.life {
+			continue
+		}
 		select {
 		case s.Events <- data:
 		default:
@@ -124,18 +136,26 @@ func (e *Engine) Plant(ctx context.Context, visitor string, req PlantRequest) (P
 			return PlantResult{}, ErrSpacing
 		}
 	}
+	// Gifts use a precondition on new writes only. A committed retry must
+	// still succeed after residents move on to their next location.
+	created := time.Now().UTC()
+	if err := e.state.Garden.checkRecipient(req, created); err != nil {
+		return PlantResult{}, err
+	}
 	var random [20]byte
 	if _, err = rand.Read(random[:]); err != nil {
 		return PlantResult{}, err
 	}
-	f := Flower{ID: hex.EncodeToString(random[:16]), GardenID: req.GardenID, X: req.X, Y: req.Y, Seed: binary.LittleEndian.Uint32(random[16:]), Palette: req.Palette, StyleVersion: 1, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	f := Flower{ID: hex.EncodeToString(random[:16]), GardenID: req.GardenID, X: req.X, Y: req.Y, Seed: binary.LittleEndian.Uint32(random[16:]), Palette: req.Palette, StyleVersion: 1, CreatedAt: created.Format(time.RFC3339Nano)}
 	if err = e.store.plant(ctx, f, visitor, req.RequestID); err != nil {
 		return PlantResult{}, err
 	}
 	e.state.Flowers = append(e.state.Flowers, f)
 	e.state.Garden.Revision++
 	e.state.Garden.Planted++
-	result := PlantResult{Type: "flower", Revision: e.state.Garden.Revision, Flower: f}
+	// Keep a planting and its response in one ordered WebSocket event.
+	e.state.Life = lifeAt(e.state.Garden, e.state.Flowers, time.Now())
+	result := PlantResult{Type: "flower", Revision: e.state.Garden.Revision, Flower: f, Life: e.state.Life.clone()}
 	e.broadcast(result)
 	return result, nil
 }
@@ -149,7 +169,7 @@ func (e *Engine) Pause(ctx context.Context, paused bool) error {
 	}
 	e.state.Garden.Paused = paused
 	e.state.Garden.Revision++
-	e.broadcast(e.state)
+	e.broadcastSnapshot()
 	return nil
 }
 
@@ -209,7 +229,7 @@ func (e *Engine) BanFlower(ctx context.Context, id string) error {
 	}
 	e.state.Flowers = visible
 	e.state.Garden.Revision++
-	e.broadcast(e.state)
+	e.broadcastSnapshot()
 	return nil
 }
 
@@ -252,7 +272,7 @@ func (e *Engine) Hide(ctx context.Context, id string, hidden bool) error {
 	}
 	e.state.Flowers = visible
 	e.state.Garden.Revision++
-	e.broadcast(e.state)
+	e.broadcastSnapshot()
 	return nil
 }
 
@@ -274,7 +294,8 @@ func (e *Engine) NewGarden(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, "UPDATE gardens SET active=0"); err != nil {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, "INSERT INTO gardens(created_at) VALUES (?)", time.Now().UTC().Format(time.RFC3339Nano))
+	born := time.Now().UTC()
+	result, err := tx.ExecContext(ctx, "INSERT INTO gardens(created_at) VALUES (?)", born.Format(time.RFC3339Nano))
 	if err != nil {
 		return err
 	}
@@ -286,7 +307,7 @@ func (e *Engine) NewGarden(ctx context.Context) error {
 		return err
 	}
 	// No fallible reads after commit: the cache and broadcast must reflect the committed state.
-	e.state = Snapshot{Type: "snapshot", Garden: Garden{ID: id, Width: WorldWidth, Height: WorldHeight, Capacity: Capacity}, Flowers: []Flower{}}
-	e.broadcast(e.state)
+	e.state = Snapshot{Type: "snapshot", Garden: Garden{ID: id, born: born, Width: WorldWidth, Height: WorldHeight, Capacity: Capacity}, Flowers: []Flower{}}
+	e.broadcastSnapshot()
 	return nil
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { LifeEvent } from "../garden/life";
 import { acknowledge, reconcile } from "../garden/model";
 import type {
   FlowerEvent,
@@ -87,13 +88,14 @@ export function useGarden() {
         return;
       const url = new URL("/api/v1/ws", location.href);
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      url.searchParams.set("life", "1");
       const socket = new WebSocket(url);
       socketRef.current = socket;
       socket.onmessage = (event) => {
         if (!active || socket !== socketRef.current) return;
         try {
-          const message = JSON.parse(event.data) as Snapshot | FlowerEvent;
-          if (message.type !== "snapshot" && message.type !== "flower")
+          const message = JSON.parse(event.data) as Snapshot | FlowerEvent | LifeEvent;
+          if (message.type !== "snapshot" && message.type !== "flower" && message.type !== "life")
             throw new Error("Unknown message");
           const next = reconcile(stateRef.current, message);
           if (!next) {
@@ -148,6 +150,11 @@ export function useGarden() {
       if (stateRef.current) connect();
       else void initialize();
     };
+    const offline = () => {
+      setConnection("offline");
+      socketRef.current?.close();
+    };
+    window.addEventListener("offline", offline);
     window.addEventListener("online", wake);
     void initialize();
     return () => {
@@ -155,6 +162,7 @@ export function useGarden() {
       abort.abort();
       clearTimeout(timer);
       socketRef.current?.close();
+      window.removeEventListener("offline", offline);
       window.removeEventListener("online", wake);
     };
   }, [update]);
@@ -169,11 +177,8 @@ export function useGarden() {
 
   const plant = useCallback(
     async (req: PlantRequest) => {
-      const post = () =>
-        request<FlowerEvent>("flowers", {
-          method: "POST",
-          body: JSON.stringify(req),
-        });
+      const body = JSON.stringify(req);
+      const post = () => request<FlowerEvent>("flowers", { method: "POST", body });
       let result: FlowerEvent;
       try {
         result = await post();

@@ -19,7 +19,25 @@ React + TypeScript / Canvas 2D / Go / SQLite. Frontend assets are embedded into 
 - Idempotent planting, consistent snapshot/subscription ordering, reconnect snapshots, slow-client disconnection.
 - Admin commands through a private Unix socket; consistent SQLite backups; versioned image deployment and schema-checked image rollback.
 
-The first garden starts with **16 actual, persisted flowers planted by the program**. No visitor counts or recent activity are simulated. The initial release has one active garden; earlier gardens remain in SQLite when the gardener starts a new one. An archive browsing UI is not implemented yet.
+The first garden starts with **16 actual, persisted flowers planted by the program**. The three fictional residents never count as visitors or plant flowers. Earlier gardens remain in SQLite when the gardener starts a new one. There is no archive browsing UI yet.
+
+## 花园里的小居民
+
+选好颜色，点开画师**桃桃**、点心师**团子**或送信员**小露**，就能在他们身边种花。也可以直接点空地。种下的那一刻，离花最近的居民会先发现它。试试给团子种一朵晴蓝花，再翻开**花园手记**，看看谁会收到他烤的小饼。点故事旁的「找花」，就能回到那朵花身边。
+
+- 花园每 30 秒走一步，12 分钟过完清晨、白昼、黄昏和夜晚。花的位置和颜色会影响居民的灵感和邀约。接下来三步里能看到邀请、回应和结局。中途又有花开，最新的一朵会优先续写故事。
+- 手记展示最近 8 条故事，每位居民记住最近 4 条经历。爱心表示两人最近 6 分钟的来往，最多 5 颗。再来时，浏览器用本地保存的花园和故事编号标出「你不在时」的片段，最多回看 8 条。
+- 居民由 Go 服务按本地规则驱动，无需模型密钥。服务根据花园创建时间和当前可见的花重算最近的故事，离线或重启后也能接上。隐藏花朵会改变相关回忆，换新花园会重新开始。无需迁移 SQLite，服务器也不保存访客的阅读进度。
+
+### 居民接口
+
+匿名即可看故事。给居民种花沿用原有的种花接口和验证规则。
+
+| 接口 | 数据 |
+| --- | --- |
+| `GET /api/v1/garden` | 快照中的 `life` 包含步数 `tick`、时段 `phase`、下次更新时间 `nextAt`、居民 `residents` 和故事 `stories`。 |
+| `GET /api/v1/ws?life=1` | WebSocket 首帧为完整快照，随后接收 `flower` 和定时的 `life` 事件。后者携带 `gardenId`、`revision` 和 `life`，不递增版本号。省略参数即可沿用原来的事件类型。 |
+| `POST /api/v1/flowers` | 给居民种花可传 `recipient`（`momo`、`tuan` 或 `lu`）。若另一位居民离花更近，返回 `409 resident_moved`，不会种下。首次成功响应和 `flower` 事件带有 `life`。重复请求返回 `duplicate: true`，不会再次触发故事。 |
 
 ## Run locally
 
@@ -87,7 +105,7 @@ web/src/
   components/      dialog and Turnstile widget
 server/
   cmd/garden/      serve, backup, healthcheck and Unix-socket admin CLI
-  internal/garden/ SQLite schema, transactions, garden coordinator
+  internal/garden/ SQLite schema, transactions, garden coordinator, resident stories
   internal/httpapi/ origin checks, cookies, verification, limits and HTTP/WS
   internal/assets/ embedded frontend output
 deploy/           Dockerfile, Compose, Caddy and Tunnel examples

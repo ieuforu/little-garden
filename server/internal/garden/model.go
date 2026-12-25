@@ -1,6 +1,9 @@
 package garden
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 const (
 	WorldWidth  = 2400
@@ -11,18 +14,20 @@ const (
 )
 
 var (
-	ErrFull     = errors.New("garden_full")
-	ErrPaused   = errors.New("garden_paused")
-	ErrSpacing  = errors.New("too_close")
-	ErrInvalid  = errors.New("invalid_flower")
-	ErrStale    = errors.New("garden_changed")
-	ErrConflict = errors.New("request_id_conflict")
-	ErrBanned   = errors.New("session_blocked")
-	ErrBusy     = errors.New("garden_busy")
-	ErrNotFound = errors.New("flower_not_found")
+	ErrFull          = errors.New("garden_full")
+	ErrPaused        = errors.New("garden_paused")
+	ErrSpacing       = errors.New("too_close")
+	ErrInvalid       = errors.New("invalid_flower")
+	ErrResidentMoved = errors.New("resident_moved")
+	ErrStale         = errors.New("garden_changed")
+	ErrConflict      = errors.New("request_id_conflict")
+	ErrBanned        = errors.New("session_blocked")
+	ErrBusy          = errors.New("garden_busy")
+	ErrNotFound      = errors.New("flower_not_found")
 )
 
 type Garden struct {
+	born     time.Time
 	ID       int64 `json:"id"`
 	Width    int   `json:"width"`
 	Height   int   `json:"height"`
@@ -44,9 +49,10 @@ type Flower struct {
 }
 
 type Snapshot struct {
-	Type    string   `json:"type"`
-	Garden  Garden   `json:"garden"`
-	Flowers []Flower `json:"flowers"`
+	Type    string      `json:"type"`
+	Garden  Garden      `json:"garden"`
+	Flowers []Flower    `json:"flowers"`
+	Life    *GardenLife `json:"life"`
 }
 
 type PlantRequest struct {
@@ -55,11 +61,13 @@ type PlantRequest struct {
 	X         float64 `json:"x"`
 	Y         float64 `json:"y"`
 	Palette   int     `json:"palette"`
+	Recipient string  `json:"recipient,omitempty"`
 }
 
 type PlantResult struct {
-	Type      string `json:"type"`
-	Revision  int64  `json:"revision"`
-	Flower    Flower `json:"flower"`
-	Duplicate bool   `json:"duplicate,omitempty"`
+	Type      string      `json:"type"`
+	Revision  int64       `json:"revision"`
+	Flower    Flower      `json:"flower"`
+	Duplicate bool        `json:"duplicate,omitempty"`
+	Life      *GardenLife `json:"life,omitempty"`
 }

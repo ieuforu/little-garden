@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState } from "react";
+import { Journal, JournalStrip, Profile, useReturnStories } from "./components/Journal";
+import { Meadow } from "./components/Meadow";
+import { Residents } from "./components/Residents";
+import { nearbySpot, phases } from "./garden/life";
+import type { ResidentID } from "./garden/life";
 import { Dialog } from "./components/Dialog";
 import { Turnstile } from "./components/Turnstile";
 import { GardenRenderer } from "./garden/renderer";
-import { canPlant, palettes } from "./garden/model";
+import { canPlant, palettes, plantingRequest } from "./garden/model";
 import type { PlantRequest, Point } from "./garden/model";
 import { APIError, useGarden } from "./realtime/useGarden";
 
@@ -28,6 +33,15 @@ function Bloom({
         ))}
       </g>
       <circle cx="20" cy="20" r="4.5" fill="#f5e6b9" />
+    </svg>
+  );
+}
+function Sprig() {
+  return (
+    <svg className="sprig" viewBox="0 0 50 32" fill="currentColor" aria-hidden="true">
+      <path d="M2 6Q18 24 47 26" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M14 16Q4 19 1 10Q8 9 14 16M25 21Q13 28 8 21Q15 17 25 21M27 22Q16 16 18 5Q27 10 27 22M37 25Q28 34 20 29Q28 23 37 25M39 25Q30 18 32 12Q41 16 39 25" />
+      <circle cx="11" cy="6" r="3.6" fill="#d99179" />
     </svg>
   );
 }
@@ -95,6 +109,7 @@ const messages: Record<string, string> = {
   network_error: "连接中断，重新连接后会确认这朵花是否已保存。",
   verification_failed: "验证未通过，请再试一次。",
   invalid_flower: "请在花田范围内选择空地。",
+  resident_moved: "小居民刚走开了，花还没种下。再点一下头像送花吧。",
 };
 
 export default function App() {
@@ -108,15 +123,23 @@ export default function App() {
     expiresAt,
   } = useGarden();
   const canvas = useRef<HTMLCanvasElement>(null);
+  const neighbors = useRef<HTMLDivElement>(null);
+  const [focus, setFocus] = useState<ResidentID | null>(null);
+  const life = snapshot?.life;
+  const connected = connection === "connected";
+  const { missed, dismiss } = useReturnStories(snapshot?.garden.id, life, connected);
+  const resident = life?.residents.find((r) => r.id === focus);
   const renderer = useRef<GardenRenderer | null>(null);
-  const action = useRef<(point: Point) => void>(() => {});
+  const action = useRef<(point: Point, recipient?: ResidentID) => void>(() => {});
   const pendingGate = useRef<PlantRequest | null>(null);
+  const latest = useRef({ snapshot, connected });
+  latest.current = { snapshot, connected };
   const busy = useRef(false);
   const verificationBusy = useRef(false);
   const [palette, setPalette] = useState(0);
   const [pending, setPending] = useState<Point | null>(null);
   const [notice, setNotice] = useState("");
-  const [dialog, setDialog] = useState<"about" | "verify" | null>(null);
+  const [dialog, setDialog] = useState<"about" | "verify" | "journal" | "profile" | null>(null);
   const [sound, setSound] = useState(false);
   const audio = useRef<AudioContext | null>(null);
   const cooldown = useRef(0);
@@ -125,10 +148,10 @@ export default function App() {
   const [canvasError, setCanvasError] = useState(false);
 
   useEffect(() => {
-    if (!canvas.current) return;
+    if (!canvas.current || !neighbors.current) return;
     try {
-      renderer.current = new GardenRenderer(canvas.current, (point) =>
-        action.current(point),
+      renderer.current = new GardenRenderer(
+        canvas.current, (point) => action.current(point), neighbors.current,
       );
     } catch {
       setCanvasError(true);
@@ -196,10 +219,12 @@ export default function App() {
     busy.current = true;
     setPending(req);
     try {
-      await plant(req);
+      const result = await plant(req);
+      const story = result.life?.stories.find((s) => s.flowerId === result.flower.id);
+      const actor = result.life?.residents.find((r) => r.id === story?.actors[0]);
       // A confirmed network retry is still one successful action in this visit.
       setMine((value) => value + 1);
-      setNotice("种下了，花朵已保存。");
+      setNotice(actor ? `种下了！${actor.name}说：“${actor.thought}”` : "种下了，花朵已保存。");
       if (sound) chime();
     } catch (error) {
       explain(error);
@@ -208,7 +233,7 @@ export default function App() {
       setPending(null);
     }
   }
-  action.current = (point) => {
+  action.current = (point, recipient) => {
     if (
       !snapshot ||
       !config ||
@@ -238,12 +263,7 @@ export default function App() {
       setNotice("这里离其他花太近，换一块空地试试。");
       return;
     }
-    const req = {
-      ...point,
-      palette,
-      gardenId: snapshot.garden.id,
-      requestId: crypto.randomUUID(),
-    };
+    const req = plantingRequest(point, snapshot.garden.id, palette, recipient);
     if (expiresAt * 1000 > Date.now() + 30_000) {
       void submit(req);
       return;
@@ -260,9 +280,15 @@ export default function App() {
     try {
       await authenticate(token);
       const req = pendingGate.current;
+      if (!req) return;
       pendingGate.current = null;
       setDialog(null);
-      if (req) await submit(req);
+      if (req.recipient) {
+        // A neighbor can walk across the field during verification. Choose
+        // their current spot once, before sending the idempotent request.
+        const point = giftSpot(req.recipient, req.gardenId);
+        if (point) await submit({ ...req, ...point });
+      } else await submit(req);
     } catch (error) {
       setDialog(null);
       pendingGate.current = null;
@@ -278,10 +304,46 @@ export default function App() {
     else setNotice("当前画面没有找到空地，可以拖动或缩小花田再试。");
   }
   function closeDialog() {
+    if (dialog === "journal") dismiss();
     setDialog(null);
     pendingGate.current = null;
   }
-  const connected = connection === "connected";
+  function inspect(id: ResidentID) {
+    if (dialog === "journal") dismiss();
+    setFocus(id);
+    setDialog("profile");
+  }
+  function giftSpot(id: ResidentID, gardenId: number) {
+    const { snapshot: current, connected } = latest.current;
+    if (!connected) {
+      setNotice("正在重新连接，请连接成功后再种。");
+      return null;
+    }
+    const village = current?.life;
+    const target = village?.residents.find((r) => r.id === id);
+    if (!current || current.garden.id !== gardenId || !village || !target) {
+      setNotice(messages.garden_changed);
+      return null;
+    }
+    const point = nearbySpot(target, village.residents, current.flowers, current.garden);
+    if (point) renderer.current?.reveal(point);
+    else setNotice("这里已经开满了花，换一块空地吧。");
+    return point;
+  }
+  function findBloom(id: string) {
+    const flower = snapshot?.flowers.find((item) => item.id === id);
+    if (!flower) return;
+    closeDialog();
+    renderer.current?.locate(flower);
+    setNotice("故事里的" + palettes[flower.palette].name + "花，就在这里。");
+    canvas.current?.scrollIntoView({ block: "nearest" });
+  }
+  function gift() {
+    if (!resident || !snapshot) return;
+    closeDialog();
+    const point = giftSpot(resident.id, snapshot.garden.id);
+    if (point) action.current(point, resident.id);
+  }
   const count = snapshot?.flowers.length ?? 0;
 
   return (
@@ -306,8 +368,8 @@ export default function App() {
       <main>
         <section className="intro" aria-labelledby="page-title">
           <div>
-            <h1 id="page-title">一起种花</h1>
-            <p>选个颜色，在空地种下一朵。</p>
+            <h1 id="page-title"><Sprig />一起种花<Sprig /></h1>
+            <p>{life ? "点空地种一朵花，点小居民听听他们的心事。" : "选个颜色，在空地种下一朵。"}</p>
           </div>
 
         </section>
@@ -315,6 +377,19 @@ export default function App() {
         <section className="garden-section" aria-label="共享花园">
           <div className="garden-topline">
             <div className="garden-meta">
+              {life && (
+                <span className={`phase ${life.phase}`}>
+                  <svg width="16" height="16" viewBox="0 0 20 20" aria-hidden="true" fill="none"
+                    stroke="currentColor" strokeLinecap="round" strokeWidth="1.6">
+                    {life.phase === "night"
+                      ? <path d="M8 2A8 8 0 1 0 18 12A8 8 0 0 1 8 2Z" />
+                      : life.phase === "day"
+                        ? <><circle cx="10" cy="10" r="4" /><path d="M10 1V3M10 17V19M1 10H3M17 10H19M4 4L5 5M15 15L16 16M4 16L5 15M15 5L16 4" /></>
+                        : <path d="M1 13H19M5 13A5 5 0 1 1 15 13M10 3V5M3 6L4 7M17 6L16 7M5 17H15" />}
+                  </svg>
+                  {phases[life.phase]}
+                </span>
+              )}
               <SeedIcon />
               <span className="garden-index">
                 第 {snapshot?.garden.id ?? 1} 块花田
@@ -353,7 +428,8 @@ export default function App() {
             </div>
           </div>
 
-          <div className="garden-stage">
+          <div className={`garden-stage ${life?.phase ?? "morning"}`}>
+            {life && <Meadow />}
             <canvas
               ref={canvas}
               className="garden-canvas"
@@ -362,6 +438,14 @@ export default function App() {
               aria-label={`共享花园，${count} 朵花。点击空地种花，拖动平移；键盘方向键移动位置，回车种花。也可使用下方随机种一朵按钮。`}
               aria-describedby="garden-help"
             />
+            <div className="neighbors" ref={neighbors}>
+              {life && !canvasError && (
+                <Residents life={life} inspect={inspect} reveal={(id) => {
+                  const friend = life.residents.find((r) => r.id === id);
+                  if (friend) renderer.current?.reveal(friend);
+                }} />
+              )}
+            </div>
             {(!snapshot || canvasError) && (
               <div className="garden-loading" role="status">
                 <Bloom color="#be6d4b" size={32} />
@@ -374,7 +458,7 @@ export default function App() {
                 </p>
               </div>
             )}
-            {snapshot && count === 0 && (
+            {snapshot && !life && count === 0 && (
               <div className="empty-garden">
                 <Bloom color={palettes[palette].color} size={32} />
                 <p>这里还没有花</p>
@@ -393,6 +477,9 @@ export default function App() {
             </div>
           </div>
 
+          {life && (
+            <JournalStrip life={life} missed={missed} connected={connected} open={() => setDialog("journal")} />
+          )}
           <div className="plant-toolbar">
             <div className="seed-picker" role="group" aria-label="选择花的颜色">
               {palettes.map((p, i) => (
@@ -469,17 +556,33 @@ export default function App() {
         <span>本次种下 <strong>{mine}</strong> 朵</span>
       </footer>
 
+      {dialog === "journal" && life && (
+        <Dialog title="花园手记" onClose={closeDialog}>
+          <Journal locate={canvasError ? undefined : findBloom} life={life} inspect={inspect} missed={missed} connected={connected} />
+        </Dialog>
+      )}
+      {dialog === "profile" && resident && life && (
+        <Dialog key={resident.id} title={resident.name} onClose={closeDialog}>
+          <Profile locate={canvasError ? undefined : findBloom} resident={resident} life={life} inspect={inspect} palette={palette}
+            plant={gift} journal={() => setDialog("journal")}
+            locked={!connected ? "等待重连…" : snapshot?.garden.paused ? "暂时停止种花"
+              : snapshot && count >= snapshot.garden.capacity ? "花田已满"
+                : pending || verifying ? "正在种下…" : canvasError ? "暂时无法种花" : ""} />
+        </Dialog>
+      )}
       {dialog === "about" && (
         <Dialog title="关于这座花园" onClose={closeDialog}>
           <p>这是一座共享花园。种下的花会保存，也会实时出现在其他人的画面里。</p>
           <dl className="garden-instructions">
             <div><dt>种花</dt><dd>选一个颜色，点花田里的空地。也可以按“随机种一朵”。</dd></div>
+            <div><dt>居民</dt><dd>点小居民看看心事和回忆。给他们种朵花，再来翻翻花园手记，故事会接着往下长。</dd></div>
+            <div><dt>手记</dt><dd>花园里每 30 秒都有新故事。这个浏览器会记住上次读到的地方，回来时可以补读最近的几件小事。点「找花」可以在花田里找到故事中的花。</dd></div>
             <div><dt>查看</dt><dd>拖动画面移动，双指或右上角按钮缩放。</dd></div>
             <div><dt>键盘</dt><dd>聚焦花田后，用方向键选位置，回车种花。</dd></div>
           </dl>
           <div className="about-footnote">
             无需注册，首次种花需要人机验证，有效期为 24 小时。
-            花园最初的 16 朵花由程序播下，其余由访客种下。
+            花园最初的 16 朵花由程序播下，其余由访客种下。小居民是花园里的虚拟角色。
           </div>
           <a className="about-source" href="https://github.com/ieuforu/little-garden"
             target="_blank" rel="noreferrer">
@@ -497,7 +600,8 @@ export default function App() {
             />
           )}
           <p className="verification-status" role="status">
-            {verifying ? "正在验证…" : "通过后，会在刚才选的位置种下花。"}
+            {verifying ? "正在验证…" : pendingGate.current?.recipient
+              ? "通过后，会在小居民身边种下花。" : "通过后，会在刚才选的位置种下花。"}
           </p>
         </Dialog>
       )}

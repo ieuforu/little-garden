@@ -117,7 +117,12 @@ func scanFlower(row scanner) (f Flower, err error) {
 func (s *Store) load(ctx context.Context) (Snapshot, map[string]bool, error) {
 	state := Snapshot{Type: "snapshot", Flowers: make([]Flower, 0)}
 	state.Garden.Width, state.Garden.Height, state.Garden.Capacity = WorldWidth, WorldHeight, Capacity
-	err := s.db.QueryRowContext(ctx, "SELECT id,revision,paused FROM gardens WHERE active=1").Scan(&state.Garden.ID, &state.Garden.Revision, &state.Garden.Paused)
+	var born string
+	err := s.db.QueryRowContext(ctx, "SELECT id,revision,paused,created_at FROM gardens WHERE active=1").Scan(&state.Garden.ID, &state.Garden.Revision, &state.Garden.Paused, &born)
+	if err != nil {
+		return state, nil, err
+	}
+	state.Garden.born, err = time.Parse(time.RFC3339Nano, born)
 	if err != nil {
 		return state, nil, err
 	}

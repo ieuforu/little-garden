@@ -11,6 +11,9 @@ export class GardenRenderer {
   private width = 1;
   private height = 1;
   private dpr = 1;
+  // Spread plant positions across wide beds without distorting the artwork.
+  private spread = 1;
+  private automaticView = true;
   private camera: Camera = { x: 1200, y: 800, scale: 0.4 };
   private flowers: Flower[] = [];
   private garden: Garden = {
@@ -27,6 +30,8 @@ export class GardenRenderer {
   private hovered: Point | null = null;
   private pending: Flower | null = null;
   private selected = 0;
+  private located: string | null = null;
+  private locateTimer = 0;
   private frame = 0;
   private lastFrame = 0;
   private observer: ResizeObserver;
@@ -41,6 +46,7 @@ export class GardenRenderer {
   constructor(
     private canvas: HTMLCanvasElement,
     private onPlant: (point: Point) => void,
+    private neighbors: HTMLElement,
   ) {
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("Canvas is unavailable");
@@ -60,6 +66,7 @@ export class GardenRenderer {
   }
   dispose() {
     this.disposed = true;
+    window.clearTimeout(this.locateTimer);
     cancelAnimationFrame(this.frame);
     this.observer.disconnect();
     this.canvas.removeEventListener("pointerdown", this.down);
@@ -104,6 +111,7 @@ export class GardenRenderer {
     this.draw(performance.now());
   }
   zoom(amount: number) {
+    this.automaticView = false;
     this.camera.scale = Math.max(
       this.fitScale(),
       Math.min(1.4, this.camera.scale * amount),
@@ -111,12 +119,36 @@ export class GardenRenderer {
     this.draw(performance.now());
   }
   fit() {
+    this.automaticView = false;
     this.camera = {
       x: this.garden.width / 2,
       y: this.garden.height / 2,
       scale: this.fitScale(),
     };
     this.draw(performance.now());
+  }
+  reveal(point: Point) {
+    const x = (point.x - this.camera.x) * this.camera.scale * this.spread;
+    const y = (point.y - this.camera.y) * this.camera.scale;
+    if (Math.abs(x) <= this.width / 2 - 54 && Math.abs(y) <= this.height / 2 - 76) return;
+    this.camera.x = point.x;
+    this.camera.y = point.y;
+    this.draw(performance.now());
+  }
+  locate(flower: Flower) {
+    this.automaticView = false;
+    this.camera = {
+      x: flower.x,
+      y: flower.y + 60,
+      scale: Math.max(this.camera.scale, 0.52),
+    };
+    this.located = flower.id;
+    this.draw(performance.now());
+    window.clearTimeout(this.locateTimer);
+    this.locateTimer = window.setTimeout(() => {
+      this.located = null;
+      this.draw(performance.now());
+    }, 4500);
   }
   randomSpot(): Point | null {
     for (let i = 0; i < 100; i++) {
@@ -129,25 +161,30 @@ export class GardenRenderer {
     return null;
   }
   private fitScale() {
-    return Math.min(
-      (this.width - 28) / this.garden.width,
-      (this.height - 80) / this.garden.height,
-    );
+    return Math.max(0.06, Math.min(
+      (this.width - 18) / (this.garden.width * this.spread),
+      (this.height - 12) / this.garden.height,
+    ));
   }
   private resize = () => {
     const rect = this.canvas.getBoundingClientRect();
-    const first = this.width === 1;
+    const previousFit = this.fitScale();
     this.width = Math.max(1, rect.width);
     this.height = Math.max(1, rect.height);
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.canvas.width = Math.round(this.width * this.dpr);
     this.canvas.height = Math.round(this.height * this.dpr);
-    if (first) this.camera.scale = Math.max(0.28, this.fitScale());
+    this.spread = Math.min(2.6, Math.max(1,
+      (this.width - 18) * this.garden.height / ((this.height - 12) * this.garden.width)));
+    const fit = this.fitScale();
+    const initial = this.width < 690 ? Math.min(0.29, (this.width - 72) / 825) : fit;
+    this.camera.scale = this.automaticView ? Math.max(initial, fit)
+      : Math.max(fit, Math.min(1.4, this.camera.scale * fit / previousFit));
     this.draw(performance.now());
   };
   private toWorld(point: Point): Point {
     return {
-      x: (point.x - this.width / 2) / this.camera.scale + this.camera.x,
+      x: (point.x - this.width / 2) / (this.camera.scale * this.spread) + this.camera.x,
       y: (point.y - this.height / 2) / this.camera.scale + this.camera.y,
     };
   }
@@ -189,7 +226,7 @@ export class GardenRenderer {
           0,
           Math.min(
             this.garden.width,
-            this.camera.x - (point.x - previous.x) / this.camera.scale,
+            this.camera.x - (point.x - previous.x) / (this.camera.scale * this.spread),
           ),
         );
         this.camera.y = Math.max(
@@ -286,11 +323,14 @@ export class GardenRenderer {
     c.clearRect(0, 0, this.width, this.height);
     c.translate(this.width / 2, this.height / 2);
     c.scale(this.camera.scale, this.camera.scale);
-    c.translate(-this.camera.x, -this.camera.y);
-    const left = this.camera.x - this.width / (2 * this.camera.scale),
-      right = this.camera.x + this.width / (2 * this.camera.scale);
+    const xScale = this.spread * this.camera.scale;
+    c.translate(-this.camera.x * this.spread, -this.camera.y);
+    this.projectResidents(xScale, this.camera.scale);
+    const left = this.camera.x - this.width / (2 * xScale),
+      right = this.camera.x + this.width / (2 * xScale);
     const top = this.camera.y - this.height / (2 * this.camera.scale),
       bottom = this.camera.y + this.height / (2 * this.camera.scale);
+    this.grass();
     for (const f of this.flowers) {
       if (
         f.x < left - 100 ||
@@ -304,6 +344,25 @@ export class GardenRenderer {
       if (growth === 1) this.born.delete(f.id);
       this.flower(f, now, 1 - (1 - growth) ** 3);
     }
+    // Resolve the ID in the live set. A moderated flower should disappear
+    // immediately, even while the visitor follows its journal entry.
+    const target = this.located && this.flowers.find((flower) => flower.id === this.located);
+    if (target) {
+      const scale = this.camera.scale;
+      c.save();
+      c.translate(target.x * this.spread, target.y);
+      c.lineWidth = 3 / scale;
+      c.setLineDash([5 / scale, 5 / scale]);
+      c.lineCap = "round";
+      c.lineDashOffset = this.motion.matches ? 0 : -now / (40 * scale);
+      c.beginPath();
+      c.arc(0, 0, 83 * Math.min(1.48, 1.12 * Math.sqrt(this.spread)), 0, 2 * Math.PI);
+      c.shadowColor = "#765934";
+      c.shadowBlur = 4;
+      c.strokeStyle = "#fffbea";
+      c.stroke();
+      c.restore();
+    }
     if (this.pending) {
       c.save();
       c.globalAlpha = 0.4;
@@ -312,7 +371,8 @@ export class GardenRenderer {
     }
     if (this.hovered && !this.pointers.size && !this.garden.paused) {
       const valid = canPlant(this.hovered, this.flowers, this.garden);
-      const { x, y } = this.hovered;
+      const { y } = this.hovered;
+      const x = this.hovered.x * this.spread;
       c.strokeStyle = valid ? palettes[this.selected].color : "#a99888";
       c.lineWidth = 1.5 / this.camera.scale;
       c.setLineDash([3 / this.camera.scale, 5 / this.camera.scale]);
@@ -330,8 +390,59 @@ export class GardenRenderer {
       }
     }
   }
+  // Buttons are siblings of the canvas so keyboard focus and assistive
+  // technology work just as they do for the planting controls.
+  private projectResidents(sx: number, sy: number) {
+    const x = this.width / 2 - this.camera.x * sx;
+    const y = this.height / 2 - this.camera.y * sy;
+    const view = [x, y, sx, sy].join();
+    if (this.projection === view) return;
+    this.projection = view;
+    // Project positions only. A scaled parent makes animated SVGs rasterize
+    // at the wrong resolution, especially when zooming out on a phone.
+    const style = this.neighbors.style;
+    style.left = `${x}px`;
+    style.top = `${y}px`;
+    style.setProperty("--view-x", String(sx));
+    style.setProperty("--view-y", String(sy));
+    const size = Math.min(120, Math.max(56, (sx + sy) * 131), sx * 255);
+    style.setProperty("--buddy-size", `${Math.max(48, Math.round(size))}px`);
+    this.neighbors.classList.toggle("compact", sx < .2);
+  }
+  private projection = "";
+
+  private grass() {
+    const c = this.ctx;
+    c.save();
+    c.lineWidth = 3.5;
+    c.lineCap = "round";
+    c.strokeStyle = "#66855454";
+    c.beginPath();
+    for (let i = 0; i < 99; i++) {
+      const x = ((i * 647 + i * i * 89) % this.garden.width) * this.spread;
+      const y = (i * 461 + i * i * 17) % (this.garden.height - 395) + 390;
+      const r = 5 + i % 15;
+      c.moveTo(x - r, y - r * .6);
+      c.lineTo(x - 4, y);
+      c.moveTo(x + 3, y);
+      c.lineTo(x + r * .65, y - r);
+    }
+    c.stroke();
+    c.fillStyle = "#fff5cf9e";
+    c.beginPath();
+    for (let i = 0; i < 95; i++) {
+      const x = ((i * 773 + i * i * 61) % this.garden.width) * this.spread;
+      const y = (i * 953 + i * i * 31) % (this.garden.height - 370) + 365;
+      c.moveTo(x + 5, y);
+      c.ellipse(x, y, 5 + i % 6, 4, -.3, 0, Math.PI * 2);
+    }
+    c.fill();
+    c.restore();
+  }
+
   private flower(f: Flower, now: number, grow: number) {
-    const c = this.ctx,
+    const x = f.x * this.spread,
+      c = this.ctx,
       p = palettes[f.palette] ?? palettes[0];
     const random = (salt: number) => {
       let x = (f.seed ^ salt) >>> 0;
@@ -340,25 +451,25 @@ export class GardenRenderer {
       return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
     };
     const stem = 140 + random(35) * 100,
-      radius = 45 + random(72) * 23,
+      radius = (45 + random(72) * 23) * Math.min(1.48, 1.12 * Math.sqrt(this.spread)),
       bend = (random(41) - 0.5) * 75;
     const sway = this.motion.matches
       ? 0
       : Math.sin(now / 2500 + (f.seed % 20)) * 5;
     const baseY = f.y + stem,
       headY = baseY - stem * grow,
-      headX = f.x + bend * (1 - grow) + sway * grow;
+      headX = x + bend * (1 - grow) + sway * grow;
     c.fillStyle = "#6e765710";
     c.beginPath();
-    c.ellipse(f.x, baseY + 4, 20, 5, 0, 0, Math.PI * 2);
+    c.ellipse(x, baseY + 4, 20, 5, 0, 0, Math.PI * 2);
     c.fill();
     c.strokeStyle = p.leaf;
-    c.lineWidth = 2.3;
+    c.lineWidth = 3.5;
     c.lineCap = "round";
     c.beginPath();
-    c.moveTo(f.x, baseY);
+    c.moveTo(x, baseY);
     c.bezierCurveTo(
-      f.x + bend,
+      x + bend,
       baseY - stem * 0.35 * grow,
       headX - bend * 0.25,
       headY + stem * 0.2 * grow,
@@ -374,21 +485,21 @@ export class GardenRenderer {
         c.fillStyle = p.leaf;
         c.globalAlpha *= 0.8;
         c.beginPath();
-        c.moveTo(f.x + bend * 0.2, y);
+        c.moveTo(x + bend * 0.2, y);
         c.bezierCurveTo(
-          f.x + sign * leaf * 0.25,
+          x + sign * leaf * 0.25,
           y - leaf * 0.8,
-          f.x + sign * leaf,
+          x + sign * leaf,
           y - leaf * 0.8,
-          f.x + sign * leaf,
+          x + sign * leaf,
           y - leaf,
         );
         c.bezierCurveTo(
-          f.x + sign * leaf,
+          x + sign * leaf,
           y - leaf * 0.1,
-          f.x + sign * leaf * 0.25,
+          x + sign * leaf * 0.25,
           y + 4,
-          f.x + bend * 0.2,
+          x + bend * 0.2,
           y,
         );
         c.fill();

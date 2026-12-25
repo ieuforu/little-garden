@@ -39,7 +39,12 @@ func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	// This is a receive-only stream. The library handles control frames and rejects app messages.
 	ctx = c.CloseRead(ctx)
-	sub := s.garden.Subscribe()
+	// Legacy clients accept only snapshots and flower messages.
+	subscribe := s.garden.Subscribe
+	if r.URL.Query().Get("life") == "1" {
+		subscribe = s.garden.SubscribeLife
+	}
+	sub := subscribe()
 	defer s.garden.Unsubscribe(sub)
 	ticker := time.NewTicker(25 * time.Second)
 	defer ticker.Stop()
